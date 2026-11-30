@@ -3,114 +3,60 @@ package com.healthdekho.ims.service;
 import com.healthdekho.ims.dto.CustomerProfileDto;
 import com.healthdekho.ims.dto.LoginRequest;
 import com.healthdekho.ims.dto.LoginResponse;
-import com.healthdekho.ims.dto.SignupRequest;
 import com.healthdekho.ims.entity.Customer;
-import com.healthdekho.ims.entity.CustomerStatus;
 import com.healthdekho.ims.entity.Role;
-import com.healthdekho.ims.exception.AccountAlreadyExistsException;
-import com.healthdekho.ims.exception.BusinessValidationException;
 import com.healthdekho.ims.exception.ResourceNotFoundException;
 import com.healthdekho.ims.repository.CustomerRepository;
 import com.healthdekho.ims.security.AuthenticatedUser;
 import com.healthdekho.ims.security.JwtService;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.security.authentication.AuthenticationManager;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
-import org.springframework.security.core.Authentication;
-import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.security.authentication.BadCredentialsException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDate;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Locale;
 
 /**
- * Handles customer authentication, registration, and current user profile retrieval.
+ * Handles customer authentication against existing customer records and configured deployment password.
  */
 @Service
 public class AuthService {
 
-    private final AuthenticationManager authenticationManager;
+    private static final String SHA256_PREFIX = "sha256:";
+
     private final CustomerRepository customerRepository;
     private final JwtService jwtService;
-    private final PasswordEncoder passwordEncoder;
-    private final String adminEmail;
+    private final String expectedPasswordSha256;
 
     public AuthService(
-            AuthenticationManager authenticationManager,
             CustomerRepository customerRepository,
             JwtService jwtService,
-            PasswordEncoder passwordEncoder,
-            @Value("${app.admin.email:ops.admin@healthdekho.com}") String adminEmail
+            @Value("${app.admin.password:}") String configuredPassword
     ) {
-        this.authenticationManager = authenticationManager;
         this.customerRepository = customerRepository;
         this.jwtService = jwtService;
-        this.passwordEncoder = passwordEncoder;
-        this.adminEmail = adminEmail != null ? adminEmail.trim() : "ops.admin@healthdekho.com";
+        this.expectedPasswordSha256 = (configuredPassword != null && !configuredPassword.isBlank())
+                ? sha256Hex(configuredPassword)
+                : null;
     }
 
     @Transactional(readOnly = true)
     public LoginResponse login(LoginRequest request) {
-        Authentication authentication = authenticationManager.authenticate(
-                new UsernamePasswordAuthenticationToken(request.email().trim(), request.password())
-        );
+        verifyPassword(request.password());
 
-        AuthenticatedUser principal = (AuthenticatedUser) authentication.getPrincipal();
-        return buildAuthResponse(principal, getCurrentCustomerProfile(principal));
-    }
-
-    /**
-     * Registers a new active customer account and returns an authenticated session payload.
-     */
-    @Transactional
-    public LoginResponse signup(SignupRequest request) {
         String normalizedEmail = request.email().trim().toLowerCase(Locale.ROOT);
-        if (normalizedEmail.equalsIgnoreCase(adminEmail)
-                || customerRepository.existsByEmailIgnoreCase(normalizedEmail)) {
-            throw new AccountAlreadyExistsException("An account with this email address already exists.");
-        }
-        if (request.dateOfBirth().isAfter(LocalDate.now())) {
-            throw new BusinessValidationException("Date of birth cannot be in the future.");
-        }
+        Customer customer = customerRepository.findByEmailIgnoreCase(normalizedEmail)
+                .orElseThrow(() -> new BadCredentialsException("Invalid email or password."));
 
-        Customer customer = new Customer();
-        customer.setEmail(normalizedEmail);
-        customer.setPasswordHash(passwordEncoder.encode(request.password()));
-        customer.setFullName(request.fullName().trim());
-        customer.setDateOfBirth(request.dateOfBirth());
-        customer.setPhone(request.phone().trim());
-        customer.setRole(Role.CUSTOMER);
-        customer.setStatus(CustomerStatus.ACTIVE);
-
-        Customer saved = customerRepository.save(customer);
-        AuthenticatedUser principal = new AuthenticatedUser(saved);
-        return buildAuthResponse(principal, toProfileDto(saved));
-    }
-
-    private LoginResponse buildAuthResponse(AuthenticatedUser principal, CustomerProfileDto profile) {
-        String token = jwtService.generateToken(principal);
-        return new LoginResponse(
-                token,
-                "Bearer",
-                jwtService.getExpirationMs(),
-                profile
-        );
+        AuthenticatedUser principal = new AuthenticatedUser(customer);
+        return buildAuthResponse(principal, toProfileDto(customer));
     }
 
     @Transactional(readOnly = true)
     public CustomerProfileDto getCurrentCustomerProfile(AuthenticatedUser principal) {
-        if (principal.isAdmin() && (principal.getCustomerId() == null || principal.getCustomerId() == 0L)) {
-            return new CustomerProfileDto(
-                    0L,
-                    principal.getUsername(),
-                    principal.getFullName(),
-                    null,
-                    "Operations",
-                    Role.ADMIN,
-                    CustomerStatus.ACTIVE
-            );
-        }
         return toProfileDto(getCustomerEntity(principal.getCustomerId()));
     }
 
@@ -124,11 +70,51 @@ public class AuthService {
         return new CustomerProfileDto(
                 customer.getCustomerId(),
                 customer.getEmail(),
-                customer.getFullName(),
+                customer.getCustomerName(),
                 customer.getDateOfBirth(),
-                customer.getPhone(),
-                customer.getRole(),
-                customer.getStatus()
+                customer.getPhoneNumber(),
+                customer.getAddress(),
+                Role.CUSTOMER
         );
+    }
+
+    private void verifyPassword(String rawOrEncryptedPassword) {
+        if (expectedPasswordSha256 == null || rawOrEncryptedPassword == null || rawOrEncryptedPassword.isBlank()) {
+            throw new BadCredentialsException("Invalid email or password.");
+        }
+        String trimmed = rawOrEncryptedPassword.trim();
+        String presentedSha256 = trimmed.regionMatches(true, 0, SHA256_PREFIX, 0, SHA256_PREFIX.length())
+                ? trimmed.substring(SHA256_PREFIX.length()).toLowerCase(Locale.ROOT)
+                : sha256Hex(rawOrEncryptedPassword);
+
+        byte[] expectedBytes = expectedPasswordSha256.getBytes(StandardCharsets.UTF_8);
+        byte[] presentedBytes = presentedSha256.getBytes(StandardCharsets.UTF_8);
+        if (!MessageDigest.isEqual(expectedBytes, presentedBytes)) {
+            throw new BadCredentialsException("Invalid email or password.");
+        }
+    }
+
+    private LoginResponse buildAuthResponse(AuthenticatedUser principal, CustomerProfileDto profile) {
+        String token = jwtService.generateToken(principal);
+        return new LoginResponse(
+                token,
+                "Bearer",
+                jwtService.getExpirationMs(),
+                profile
+        );
+    }
+
+    public static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(value.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(String.format("%02x", b));
+            }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 algorithm unavailable", ex);
+        }
     }
 }
