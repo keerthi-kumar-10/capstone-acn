@@ -6,7 +6,8 @@ VALUES
     ('Priya Verma', DATE '1985-08-20', 'priya@gmail.com', '9876543211', 'Noida'),
     ('Amit Kumar', DATE '1995-02-10', 'amit@gmail.com', '9876543212', 'Gurgaon'),
     ('Neha Singh', DATE '1992-11-25', 'neha@gmail.com', '9876543213', 'Lucknow'),
-    ('Vikas Mehta', DATE '1988-03-12', 'vikas@gmail.com', '9876543214', 'Jaipur');
+    ('Vikas Mehta', DATE '1988-03-12', 'vikas@gmail.com', '9876543214', 'Jaipur'),
+    ('Vikas Junior', DATE '2015-03-12', 'vikas-jr@gmail.com', '9876543214', 'Jaipur');
 
 INSERT INTO insurance_products (
     product_code, policy_name, policy_type, policy_term_years,
